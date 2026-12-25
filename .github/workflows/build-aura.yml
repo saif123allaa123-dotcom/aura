@@ -1,1 +1,21 @@
-
+name: build-aura
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Switch to the v1.1.6 engine
+        run: |
+          git fetch --depth=1 https://github.com/nogueiraaaabb/aura cfe9f74a572260743642ce83b1ab3e2af1ffa093
+          git checkout FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply the patch
+        run: git apply --verbose let_go_card.patch
+      - name: Build
+        run: cargo build --release -p larp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aura-exe
+          path: target/release/aura.exe
+          if-no-files-found: error
