@@ -1,0 +1,365 @@
+From 23888db8b5dbfbb5379f95c0e982a3f5293bf66d Mon Sep 17 00:00:00 2001
+From: Saif <saif@localhost>
+Date: Sat, 26 Dec 2026 00:28:09 +0200
+Subject: [PATCH] card memory: copies of title buffers go back to the PC's
+ memory while the card is over its target
+
+A title buffer's copy in the card's memory keeps the buffer's bytes twice:
+its staging buffer in the PC's memory and the card buffer shaders read. A
+copy with nothing in the air holds the same bytes in both, so its card side
+can go with nothing copied back. host::sweep asks once a second whether the
+card is over its target and, if it is, takes back up to 64 MiB of those
+copies, largest first: the copy is made again in the PC's memory from the
+CPU's side (mirrored_pc), swapped in under the table's write lock, and the
+old object retired, as place_move does. The copy is marked spilled and the
+promotion cooldown armed, so placeline may promote it back when the card has
+room again.
+
+Guards: nothing of the copy in the air (no declared range unmerged, no
+'before' twin, nothing dirty or sent, no flight writing it), no final range
+in it that a refresh would spoil, no list holding it, no slot viewing its
+buffer. Memory the GPU owns is not demoted: its bytes are the card's alone.
+
+Opt-in: LARP_MIRROR_DEMOTE=1 (default off).
+---
+ crates/larp-gpu/src/cardmem.rs |   2 -
+ crates/larp-gpu/src/finals.rs  |   7 +
+ crates/larp-gpu/src/host.rs    |   5 +-
+ crates/larp-gpu/src/shadow.rs  | 239 ++++++++++++++++++++++++++++++++-
+ 4 files changed, 249 insertions(+), 4 deletions(-)
+
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index b73418b..ba2987a 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -784,7 +784,6 @@ fn copy_placement_cap(budget: u64, upscaler: bool, reserve: Option<u64>) -> u64
+ 
+ /// Nonblocking recheck for the shadow owner. The caller owns the mode
+ /// switch and supplies bytes already scheduled for release.
+-#[allow(dead_code)]
+ pub(crate) fn demote_due(pending: u64, force: bool) -> bool {
+     LOOK.try_lock().is_ok_and(|l| {
+         l.frame == crate::frame::current() && l.at.is_some_and(|at| at.elapsed() < HELD) && l.demote_due(pending, force)
+@@ -792,7 +791,6 @@ pub(crate) fn demote_due(pending: u64, force: bool) -> bool {
+ }
+ 
+ /// Arm the promotion cooldown after publishing a cold mirror demotion.
+-#[allow(dead_code)]
+ pub(crate) fn note_demotion(frame: u64) {
+     placeline::COOLDOWN_UNTIL.fetch_max(frame.saturating_add(600), Relaxed);
+ }
+diff --git a/crates/larp-gpu/src/finals.rs b/crates/larp-gpu/src/finals.rs
+index 6583d01..d2a5f14 100644
+--- a/crates/larp-gpu/src/finals.rs
++++ b/crates/larp-gpu/src/finals.rs
+@@ -616,6 +616,13 @@ impl Held {
+         self.0.lock().unwrap_or_else(|e| e.into_inner())
+     }
+ 
++    /// Whether the copy holds no range of any final: nothing in it that a
++    /// refresh from title memory would put the title's over
++    /// (`crate::shadow` `demote_cold_copies`).
++    pub(crate) fn is_empty(&self) -> bool {
++        self.lock().is_empty()
++    }
++
+     /// `[a, b)` of `f` is in the copy now, at `f`'s generation.
+     fn mark(&self, f: &Final, a: usize, b: usize) {
+         let mut held = self.lock();
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6ab5374..9738ed2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1003,7 +1003,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
+ }
+ 
+ /// Once a second, before a submission starts: lets go of what nothing
+-/// names any more (copies of windows of title memory).
++/// names any more (copies of windows of title memory), and puts copies of
++/// title buffers back in the PC's memory while the card is over its target
++/// (`crate::shadow::demote_cold_copies`).
+ fn sweep() {
+     tick();
+     // Staged views, every few frames (`crate::descriptor::stage`).
+@@ -1021,6 +1023,7 @@ fn sweep() {
+     crate::pipeline::save_lists_soon();
+     crate::drivercache::start();
+     crate::shadow::let_go_idle();
++    crate::shadow::demote_cold_copies();
+     crate::rt::trim_live_tables();
+     crate::poolheap::trim_layouts();
+     crate::heaps::trim_idle_card_spare();
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 6c809c1..3602b42 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -4073,6 +4073,42 @@ impl Shadow {
+         self.card.is_some()
+     }
+ 
++    /// Whether the copy's bytes are the CPU's side's whole: nothing of it in
++    /// the air, no offset the card wrote that the CPU's side does not hold
++    /// yet, and no range of a final in it that a refresh from title memory
++    /// would spoil. Such a copy is one the card's side can go from
++    /// ([`demote_cold_copies`]).
++    fn card_cold(&self) -> bool {
++        if !self.card_cold_hints() {
++            return false;
++        }
++        let Some(card) = &self.card else { return false };
++        if !card.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
++            return false;
++        }
++        if !card.sent.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
++            return false;
++        }
++        // The card's side's bytes as they were when a submission's shaders
++        // started, made when they declare writes: with one, what the card
++        // wrote since is not merged into the CPU's side yet.
++        if card.before.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
++            return false;
++        }
++        // Bytes of a final the copy holds: a refresh would put the title's
++        // over them ([`crate::finals`]).
++        self.held.is_empty()
++    }
++
++    /// [`Shadow::card_cold`] by the hints alone, the copy's own locks not
++    /// taken: asked under the table's write lock ([`demote_cold_copies`]).
++    fn card_cold_hints(&self) -> bool {
++        let Some(card) = &self.card else { return false };
++        !self.has_pending.load(Ordering::Acquire)
++            && !card.has_dirty.load(Ordering::Acquire)
++            && !card.has_sent.load(Ordering::Acquire)
++    }
++
+     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
+     /// card's side before the next submission.
+     fn card_changed(&self, from: usize, to: usize) {
+@@ -5932,6 +5968,18 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
+ /// for a big one with `cards`, a buffer in the card's memory that shaders
+ /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
+ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
++    mirrored_with(start, len, card_only, true)
++}
++
++/// [`mirrored`] in the PC's memory alone, whatever room the card has: the
++/// copy a demotion of a card side makes ([`demote_cold_copies`]).
++fn mirrored_pc(start: u64, len: u64) -> Option<Shadow> {
++    mirrored_with(start, len, false, false)
++}
++
++/// [`mirrored`], with `cards` false: no buffer in the card's memory asked
++/// for, whatever the budget allows.
++fn mirrored_with(start: u64, len: u64, card_only: bool, cards: bool) -> Option<Shadow> {
+     let size = len.next_multiple_of(1 << 16);
+     let host = host()?;
+     let mut spilled = false;
+@@ -5954,7 +6002,7 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
+         card_only,
+         crate::host::shadow_ram_ok(),
+         make_host,
+-        || card_for(size, &mut spilled),
++        || if cards { card_for(size, &mut spilled) } else { None },
+         || {
+             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+         },
+@@ -6474,6 +6522,195 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
+     true
+ }
+ 
++/// The most a sweep takes back to the PC's memory: the copies it makes and
++/// the bytes it copies are the submitting thread's time, and the copies the
++/// frames read now are the last to go, not the first. A sweep a second
++/// clears 64 MiB of the excess at a time.
++const DEMOTE_MOST: u64 = 64 << 20;
++
++/// `LARP_MIRROR_DEMOTE=1` (opt-in, default off): whether copies of title
++/// buffers in the card's memory go back to the PC's memory while the card
++/// is over its target ([`demote_cold_copies`]).
++fn demote_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_MIRROR_DEMOTE").is_some_and(|v| v == "1"))
++}
++
++/// Once a second, before a submission starts, from `crate::host::sweep`,
++/// after [`let_go_idle`]: moves copies of title buffers that the card holds
++/// twice back to the PC's memory while the card is over its target
++/// (`crate::cardmem`).
++///
++/// A title buffer's copy in the card's memory is the buffer's bytes twice:
++/// the staging buffer in the PC's memory, which takes title memory as the
++/// copy is refreshed and which the CPU writes, and the card buffer the
++/// shaders read, which takes what changed of it before each submission
++/// (`card_dirty`). A copy with nothing in the air holds the same bytes in
++/// both, so nothing has to be copied back to demote it: the copy is made
++/// again in the PC's memory from the CPU's side ([`mirrored_pc`]), and the
++/// card's side goes with the old object, retired once the submissions
++/// running now have finished. What it costs is that copy's reads over the
++/// bus until `crate::cardmem::placeline` promotes it back
++/// ([`crate::cardmem::placeline::Mark::spilled`],
++/// [`crate::cardmem::note_demotion`]).
++///
++/// Not demoted: memory the GPU owns ([`Shadow::owned_copy`]), whose bytes
++/// the card is the only holder of, and any copy whose card's side holds
++/// bytes the CPU's side does not ([`demotable`]).
++///
++/// `LARP_MIRROR_DEMOTE=1` (opt-in, default off, [`demote_on`]).
++pub(crate) fn demote_cold_copies() {
++    if !demote_on() {
++        return;
++    }
++    // Nothing while the card has room, and a look now, so that
++    // `demote_due` below answers for this frame (`crate::cardmem`).
++    let Some(figures) = crate::cardmem::pressure_figures(crate::cardmem::figures()) else { return };
++    if figures.used <= figures.target() {
++        return;
++    }
++    let frame = crate::frame::current();
++    // What the table holds of a title buffer in the card's memory that nothing
++    // else holds, taken under its read lock, which every recording thread
++    // shares. A copy's own locks, and the flights in the air, are asked of
++    // each outside it.
++    let held: Vec<((u64, usize), Arc<Shadow>)> = {
++        let map = buffers();
++        map.iter()
++            .filter_map(|(key, entry)| {
++                let copy = entry.shadow.as_ref()?;
++                // The table's count alone: a list that bound the copy holds
++                // it ([`demotable`]'s are asked of the copy this thread
++                // holds, whose count is one more).
++                (copy.card.is_some() && Arc::strong_count(copy) == 1).then(|| (*key, Arc::clone(copy)))
++            })
++            .collect()
++    };
++    // What may go, largest first: the fewest copies disturbed for the bytes
++    // freed.
++    let mut candidates: Vec<_> = held
++        .into_iter()
++        .filter_map(|(key, copy)| demotable(&copy).map(|bytes| (key, copy, bytes)))
++        .collect();
++    if candidates.is_empty() {
++        return;
++    }
++    candidates.sort_by(|a, b| b.2.cmp(&a.2));
++    // What the use is over the target by, and no more than [`DEMOTE_MOST`] a
++    // sweep.
++    let mut left = figures.used.saturating_sub(figures.target()).min(DEMOTE_MOST);
++    let mut moved = 0;
++    let mut went = 0;
++    for (key, copy, bytes) in candidates {
++        if bytes > left {
++            continue;
++        }
++        // Over the target still, this sweep's copies counted: the card's own
++        // policy for a demotion, sustained and worth the reads over the bus
++        // it costs.
++        if !crate::cardmem::demote_due(moved, false) {
++            break;
++        }
++        // Made before the table is opened for the change, as
++        // [`place_move`]'s is; a copy the table replaced or let go meanwhile
++        // is left as it is.
++        let Some(replacement) = mirrored_pc(key.0, copy.len) else { continue };
++        if copy.data.is_null() || replacement.data.is_null() {
++            continue;
++        }
++        // The CPU's side of a copy in the card's memory, under the lock that
++        // guards it (`merge_under_writes`, `card_merge_relay`).
++        {
++            let _side = copy.before.lock().unwrap_or_else(|e| e.into_inner());
++            // SAFETY: both mappings hold the copy's bytes, `bytes` of them
++            // (the CPU's side of a copy in the card's memory is its staging
++            // buffer's, of its size on 64 KiB, and the replacement's is of
++            // the same size), and neither thread writes them: the table is
++            // this thread's, and no list holds the copy ([`demotable`]).
++            unsafe { std::ptr::copy_nonoverlapping(copy.data, replacement.data, bytes as usize) };
++        }
++        let mut replacement = replacement;
++        // Promotable again when the card has room (`crate::cardmem`), as a
++        // copy whose card side was refused at its making is.
++        replacement.place.spilled();
++        let replacement = Arc::new(replacement);
++        let old = {
++            let mut map = buffers_mut();
++            let entry = map
++                .range_mut((key.0, 0)..=(key.0, usize::MAX))
++                .map(|(_, entry)| entry)
++                .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, &copy)));
++            let Some(entry) = entry else { continue };
++            // The table's count and this sweep's, nothing else's: a list that
++            // bound the copy holds it, and no list can bind one while the
++            // table is held (a copy is taken from the table under its lock).
++            // The hints alone are asked here: a copy's own locks are not
++            // taken under the table's.
++            if Arc::strong_count(&copy) != 2 || !copy.card_cold_hints() {
++                continue;
++            }
++            let end = entry.end;
++            let old = entry.shadow.replace(Arc::clone(&replacement)).expect("matched the old shadow");
++            crate::descriptor::stage::changed(key.0, end);
++            old
++        };
++        // What a list bound stays with it; what binds the buffer next finds
++        // the copy in the PC's memory.
++        old.place.promoted();
++        crate::host::retire(old);
++        crate::cardmem::placeline::note(&replacement);
++        moved += bytes;
++        left -= bytes;
++        went += 1;
++    }
++    if moved != 0 {
++        // A copy just put back is not promoted again at once
++        // (`crate::cardmem`).
++        crate::cardmem::note_demotion(frame);
++        // The first time, a line a release build shows: whether the switch
++        // took effect in this run.
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Ordering::Relaxed) {
++            tracing::info!("card memory: copies of title buffers go back to the PC's memory (LARP_MIRROR_DEMOTE=1)");
++        }
++        tracing::debug!(
++            frame,
++            copies = went,
++            mib = (moved as f64) / ((1 << 20) as f64),
++            "card memory: copies of title buffers go back to the PC's memory"
++        );
++    }
++}
++
++/// Whether [`demote_cold_copies`] may take this copy back to the PC's
++/// memory, and the bytes of it that go: a title buffer's copy in the card's
++/// memory ([`Shadow::card_cold`]) that no slot or flight holds or writes.
++/// The copy is the caller's alone: nothing but the table holds it.
++fn demotable(copy: &Arc<Shadow>) -> Option<u64> {
++    // A title buffer's copy in the card's memory, and only that: memory the
++    // GPU owns has no CPU's side to go back to, and a window outside buffers
++    // is let go when idle instead ([`let_go_idle`]).
++    let card = copy.card.as_ref()?;
++    // The bytes that go are the CPU's side's, which the copy's mapping
++    // holds; a copy in card memory the CPU maps has none
++    // ([`WINDOW_MAPPED_MOST`]).
++    if copy.data.is_null() {
++        return None;
++    }
++    // A flight in the air that may write it ([`crate::cardmem::placeline`]
++    // asks the same before it promotes one), and nothing the card wrote that
++    // the CPU's side does not hold yet.
++    let (start, len) = copy.span();
++    if crate::host::flights_write(start as usize, (start + len) as usize) || !copy.card_cold() {
++        return None;
++    }
++    // A slot views its buffer: a draw this frame reads the copy it bound.
++    if crate::host::references(&copy.buffer) != 1 {
++        return None;
++    }
++    Some(card.size)
++}
++
+ /// For device-removed reports: the copy of title memory whose host range
+ /// starts closest below host GPU address `va`, and where `va` is in it.
+ pub(crate) fn near(va: u64) -> String {
+-- 
+2.34.1
+
